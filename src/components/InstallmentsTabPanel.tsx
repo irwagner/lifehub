@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bike,
   Calendar,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -13,6 +14,7 @@ import {
   Plus,
   Receipt,
   Shield,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -22,9 +24,16 @@ import {
   listTransactions,
   markNextInstallmentPaid,
   markTransactionsPaid,
+  reconcileAdvancedInstallments,
+  setTransactionPaymentDate,
   toggleTransactionStatus,
   type AccountWithBalance,
 } from '../repositories/financeRepo';
+import {
+  COMMON_CARD_BANKS,
+  groupMonthTransactionsByCard,
+  isAdvancedInstallment,
+} from '../services/cardGrouping';
 import type { Category, Transaction } from '../types/domain';
 import { addMonthsISO, currentMonthISO, formatBRL, formatDateBR, todayISO } from '../utils/format';
 
@@ -353,6 +362,10 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
   const [onlyActive, setOnlyActive] = useState(true);
   const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [groupMonthlyByCard, setGroupMonthlyByCard] = useState(true);
+  const [expandedCardKeys, setExpandedCardKeys] = useState<Record<string, boolean>>({});
+  const [editingPayDateTx, setEditingPayDateTx] = useState<Transaction | null>(null);
+  const [editingPayDateVal, setEditingPayDateVal] = useState('');
 
   // Quick Add Installment Form
   const [desc, setDesc] = useState('');
@@ -399,6 +412,29 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
 
   const groups = useMemo(() => groupInstallmentTransactions(allTxs), [allTxs]);
 
+  // Existing bank/card names + common banks for 1-tap selection
+  const suggestedBanks = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const g of groups) {
+      if (g.issuer) seen.set(g.issuer.toLowerCase(), g.issuer);
+    }
+    for (const b of COMMON_CARD_BANKS) {
+      if (!seen.has(b.toLowerCase())) seen.set(b.toLowerCase(), b);
+    }
+    return Array.from(seen.values());
+  }, [groups]);
+
+  // Detect already-paid installments that are still sitting in a future month (previously advanced)
+  const futurePaidInstallments = useMemo(() => {
+    const curMonth = currentMonthISO();
+    return allTxs.filter(
+      (tx) =>
+        isTrackedInstallmentTransaction(tx) &&
+        tx.status === 'realized' &&
+        tx.date.slice(0, 7) > curMonth,
+    );
+  }, [allTxs]);
+
   const monthlyStatement = useMemo(
     () =>
       buildMonthlyCardStatement(allTxs, activeMonth, {
@@ -407,6 +443,16 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
         issuer: issuerFilter,
       }),
     [allTxs, activeMonth, filterKind, monthStatusFilter, issuerFilter],
+  );
+
+  const monthlyGrouped = useMemo(() => {
+    const txs = monthlyStatement.items.map((i) => i.tx);
+    return groupMonthTransactionsByCard(txs);
+  }, [monthlyStatement.items]);
+
+  const monthlyItemById = useMemo(
+    () => new Map(monthlyStatement.items.map((i) => [i.tx.id, i])),
+    [monthlyStatement.items],
   );
 
   const visibleGroups = useMemo(() => {
@@ -529,10 +575,43 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
       return;
     }
     bumpDataVersion();
+    const advanced = isAdvancedInstallment(paid);
     notify(
-      group.totalCount === 1
-        ? `"${group.title}" (1x) marcada como paga!`
-        : `Parcela ${paid.installment_number}/${paid.installment_total} marcada como paga!`,
+      advanced
+        ? `Parcela ${paid.installment_number}/${paid.installment_total} adiantada e lançada em ${formatMonthShortBR(paid.date.slice(0, 7))}!`
+        : group.totalCount === 1
+          ? `"${group.title}" (1x) marcada como paga!`
+          : `Parcela ${paid.installment_number}/${paid.installment_total} marcada como paga!`,
+    );
+  };
+
+  const handleSaveCustomPaymentDate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!db || !editingPayDateTx || !editingPayDateVal) return;
+    try {
+      await setTransactionPaymentDate(db, editingPayDateTx.id, editingPayDateVal);
+      setEditingPayDateTx(null);
+      bumpDataVersion();
+      notify(`Parcela movida para ${formatMonthShortBR(editingPayDateVal.slice(0, 7))}!`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erro ao alterar mês de pagamento.', 'error');
+    }
+  };
+
+  const handleReconcileAdvanced = async (targetMonthOverride?: string) => {
+    if (!db) return;
+    const today = todayISO();
+    const overrideDate = targetMonthOverride
+      ? targetMonthOverride === today.slice(0, 7)
+        ? today
+        : `${targetMonthOverride}-01`
+      : undefined;
+    const moved = await reconcileAdvancedInstallments(db, today, overrideDate);
+    bumpDataVersion();
+    notify(
+      moved > 0
+        ? `${moved} parcela(s) adiantada(s) movida(s) para o mês em que foi(ram) paga(s)!`
+        : 'Nenhuma parcela adiantada pendente de ajuste.',
     );
   };
 
@@ -607,6 +686,41 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
           <p className="mt-1 text-xs text-slate-500">Cartão, moto, seguro e carnês</p>
         </div>
       </div>
+
+      {/* Banner: Previously advanced installments detected in future months */}
+      {futurePaidInstallments.length > 0 && (
+        <div className="rounded-2xl border border-violet-500/35 bg-violet-500/[0.08] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-violet-400" />
+              <div className="text-xs">
+                <p className="font-bold text-violet-300">
+                  {futurePaidInstallments.length} parcela(s) adiantada(s) ainda estão em meses futuros
+                </p>
+                <p className="mt-0.5 opacity-80">
+                  Elas já foram marcadas como pagas, mas ficaram na data de vencimento futura. Clique abaixo para trazê-las para o mês em que foram pagas (mantendo o vencimento original registrado).
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleReconcileAdvanced()}
+                className="rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
+              >
+                Trazer para o mês em que paguei
+              </button>
+              <button
+                type="button"
+                onClick={() => handleReconcileAdvanced(activeMonth)}
+                className="rounded-xl border border-violet-400/40 px-3 py-1.5 text-xs font-semibold text-violet-300 hover:bg-violet-500/15"
+              >
+                Trazer para {formatMonthShortBR(activeMonth)}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main View: Monthly Statement (ONLY selected month) vs All Installment Groups */}
       <section className="lh-card space-y-4">
@@ -766,14 +880,32 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
 
               <div>
                 <label className="mb-1 block text-xs font-medium">
-                  {kind === 'cartao' ? 'Qual cartão? (opcional)' : 'Banco / Seguradora (opcional)'}
+                  {kind === 'cartao' ? 'Qual banco / cartão?' : 'Banco / Seguradora (opcional)'}
                 </label>
                 <input
                   value={issuer}
                   onChange={(e) => setIssuer(e.target.value)}
-                  placeholder={kind === 'cartao' ? 'Ex.: Nubank, Inter, Itaú' : 'Ex.: Santander, Suhai'}
+                  placeholder={kind === 'cartao' ? 'Ex.: Caixa, Nubank, Inter, Itaú' : 'Ex.: Santander, Suhai'}
                   className="lh-input"
                 />
+                {kind === 'cartao' && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {suggestedBanks.slice(0, 8).map((bank) => (
+                      <button
+                        key={bank}
+                        type="button"
+                        onClick={() => setIssuer(bank)}
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition ${
+                          issuer.toLowerCase() === bank.toLowerCase()
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-500/10 opacity-80 hover:opacity-100'
+                        }`}
+                      >
+                        {bank}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -1015,7 +1147,7 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
               </div>
             </div>
 
-            {/* Status & Card Issuer Sub-filters */}
+            {/* Status, Card Issuer & Grouping Sub-filters */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 {[
@@ -1047,42 +1179,62 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
                 ))}
               </div>
 
-              {monthlyStatement.issuers.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setIssuerFilter('')}
-                    className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
-                      issuerFilter === ''
-                        ? 'bg-indigo-600 text-white'
-                        : 'border opacity-75 hover:opacity-100'
-                    }`}
-                    style={issuerFilter === '' ? undefined : { borderColor: 'var(--lh-card-border)' }}
-                  >
-                    Todos cartões
-                  </button>
-                  {monthlyStatement.issuers.map((iss) => (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {monthlyStatement.issuers.length > 0 && (
+                  <>
                     <button
-                      key={iss}
                       type="button"
-                      onClick={() => setIssuerFilter(iss)}
+                      onClick={() => setIssuerFilter('')}
                       className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
-                        issuerFilter === iss
+                        issuerFilter === ''
                           ? 'bg-indigo-600 text-white'
                           : 'border opacity-75 hover:opacity-100'
                       }`}
                       style={
-                        issuerFilter === iss ? undefined : { borderColor: 'var(--lh-card-border)' }
+                        issuerFilter === '' ? undefined : { borderColor: 'var(--lh-card-border)' }
                       }
                     >
-                      {iss}
+                      Todos cartões
                     </button>
-                  ))}
-                </div>
-              )}
+                    {monthlyStatement.issuers.map((iss) => (
+                      <button
+                        key={iss}
+                        type="button"
+                        onClick={() => setIssuerFilter(iss)}
+                        className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
+                          issuerFilter === iss
+                            ? 'bg-indigo-600 text-white'
+                            : 'border opacity-75 hover:opacity-100'
+                        }`}
+                        style={
+                          issuerFilter === iss
+                            ? undefined
+                            : { borderColor: 'var(--lh-card-border)' }
+                        }
+                      >
+                        {iss}
+                      </button>
+                    ))}
+                  </>
+                )}
+                {monthlyGrouped.cardGroups.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setGroupMonthlyByCard((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                      groupMonthlyByCard
+                        ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-400'
+                        : 'opacity-75 hover:opacity-100'
+                    }`}
+                    style={groupMonthlyByCard ? undefined : { borderColor: 'var(--lh-card-border)' }}
+                  >
+                    <CreditCard className="h-3 w-3" /> Agrupar por banco
+                  </button>
+                )}
+              </div>
             </div>
 
-            {/* Monthly Items List */}
+            {/* Monthly Items List (Collapsible by Card Bank or Flat) */}
             {monthlyStatement.items.length === 0 ? (
               <div
                 className="rounded-2xl border border-dashed py-8 text-center text-xs text-slate-500"
@@ -1093,13 +1245,210 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
                   : 'Nenhum item encontrado com este filtro de status. Clique em "Todos" para ver todos os itens do mês.'}
               </div>
             ) : (
-              <div className="space-y-2">
-                {monthlyStatement.items.map((item) => {
+              <div className="space-y-3">
+                {/* Grouped Card Accordions (e.g. Cartão (Caixa), Cartão (Nubank)) */}
+                {groupMonthlyByCard &&
+                  monthlyGrouped.cardGroups.map((cg) => {
+                    const isOpen = Boolean(expandedCardKeys[cg.key]);
+                    return (
+                      <div
+                        key={cg.key}
+                        className={`overflow-hidden rounded-2xl border transition ${
+                          cg.status === 'paid'
+                            ? 'border-emerald-500/30 bg-emerald-500/[0.04]'
+                            : 'border-indigo-500/25 bg-indigo-500/[0.03]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedCardKeys((prev) => ({ ...prev, [cg.key]: !prev[cg.key] }))
+                            }
+                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                            aria-expanded={isOpen}
+                          >
+                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-500/10 text-slate-400">
+                              {isOpen ? (
+                                <ChevronDown className="h-4 w-4" />
+                              ) : (
+                                <ChevronRight className="h-4 w-4" />
+                              )}
+                            </span>
+                            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+                              <CreditCard className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="truncate text-sm font-bold">{cg.label}</span>
+                                <span className="rounded-full bg-slate-500/15 px-2 py-0.5 text-[10px] font-semibold">
+                                  {cg.totalCount} {cg.totalCount === 1 ? 'item' : 'itens'}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {cg.status === 'paid'
+                                  ? `Tudo pago (${cg.paidCount}/${cg.totalCount}) · clique na seta para expandir`
+                                  : cg.status === 'partial'
+                                    ? `Pago ${formatBRL(cg.paidAmount)} · Falta ${formatBRL(cg.pendingAmount)}`
+                                    : `Em aberto (${cg.pendingCount} item(ns)) · clique na seta para expandir`}
+                              </p>
+                            </div>
+                          </button>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                                cg.status === 'paid'
+                                  ? 'bg-emerald-500/15 text-emerald-500'
+                                  : cg.status === 'partial'
+                                    ? 'bg-sky-500/15 text-sky-400'
+                                    : 'bg-amber-500/15 text-amber-500'
+                              }`}
+                            >
+                              {cg.status === 'paid' ? (
+                                <>
+                                  <CheckCircle2 className="h-3 w-3" /> Pago
+                                </>
+                              ) : cg.status === 'partial' ? (
+                                <>
+                                  <Clock className="h-3 w-3" /> Parcial
+                                </>
+                              ) : (
+                                <>
+                                  <Clock className="h-3 w-3" /> Pendente
+                                </>
+                              )}
+                            </span>
+                            {cg.pendingCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (!db) return;
+                                  const ids = cg.items
+                                    .filter((t) => t.status === 'planned')
+                                    .map((t) => t.id);
+                                  const count = await markTransactionsPaid(db, ids);
+                                  bumpDataVersion();
+                                  notify(`${cg.label}: ${count} item(ns) marcado(s) como pago(s)!`);
+                                }}
+                                className="rounded-xl bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                              >
+                                Pagar fatura
+                              </button>
+                            )}
+                            <span className="text-sm font-bold tabular-nums">
+                              {formatBRL(cg.totalAmount)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {isOpen && (
+                          <div
+                            className="space-y-2 border-t p-3"
+                            style={{ borderColor: 'var(--lh-card-border)' }}
+                          >
+                            {cg.items.map((tx) => {
+                              const item = monthlyItemById.get(tx.id);
+                              if (!item) return null;
+                              const advanced = isAdvancedInstallment(tx);
+                              const catName = tx.category_id
+                                ? catMap.get(tx.category_id)?.name
+                                : null;
+                              return (
+                                <div
+                                  key={tx.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs"
+                                  style={{ borderColor: 'var(--lh-card-border)' }}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="truncate text-sm font-semibold">{item.title}</p>
+                                      <span className="rounded-full bg-slate-500/15 px-2 py-0.5 text-[10px] font-bold">
+                                        {item.installmentTotal === 1
+                                          ? '1x'
+                                          : `${item.installmentNumber}/${item.installmentTotal}`}
+                                      </span>
+                                      {advanced && tx.due_date && (
+                                        <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-400">
+                                          Adiantada · venc. {formatDateBR(tx.due_date)}
+                                        </span>
+                                      )}
+                                      {item.isFamily && (
+                                        <span className="rounded-full bg-pink-500/15 px-2 py-0.5 text-[10px] font-semibold text-pink-400">
+                                          Família
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="mt-0.5 text-[11px] text-slate-500">
+                                      {formatDateBR(tx.date)}
+                                      {catName ? ` · ${catName}` : ''}
+                                    </p>
+                                  </div>
+
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-sm font-bold tabular-nums">
+                                      {formatBRL(tx.amount)}
+                                    </span>
+                                    {item.isPaid && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingPayDateTx(tx);
+                                          setEditingPayDateVal(tx.date);
+                                        }}
+                                        title="Alterar data/mês em que esta parcela foi paga"
+                                        className="rounded-lg border p-1.5 opacity-75 hover:border-violet-500/50 hover:text-violet-400 hover:opacity-100"
+                                        style={{ borderColor: 'var(--lh-card-border)' }}
+                                      >
+                                        <CalendarClock className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        if (!db) return;
+                                        await toggleTransactionStatus(db, tx.id);
+                                        bumpDataVersion();
+                                      }}
+                                      className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
+                                        item.isPaid
+                                          ? 'bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
+                                          : 'bg-amber-500/15 text-amber-500 hover:bg-amber-500/25'
+                                      }`}
+                                    >
+                                      {item.isPaid ? (
+                                        <>
+                                          <CheckCircle2 className="h-3.5 w-3.5" /> Pago
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Clock className="h-3.5 w-3.5" /> Pendente
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                {/* Flat items (all items when ungrouped, OR non-card installments when grouped) */}
+                {(groupMonthlyByCard
+                  ? monthlyGrouped.regularTransactions
+                      .map((t) => monthlyItemById.get(t.id))
+                      .filter((x): x is MonthlyCardItem => Boolean(x))
+                  : monthlyStatement.items
+                ).map((item) => {
                   const meta = KIND_META[item.kind];
                   const Icon = meta.icon;
                   const catName = item.tx.category_id
                     ? catMap.get(item.tx.category_id)?.name
                     : null;
+                  const advanced = isAdvancedInstallment(item.tx);
 
                   return (
                     <div
@@ -1132,6 +1481,11 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
                                 {item.issuer}
                               </span>
                             )}
+                            {advanced && item.tx.due_date && (
+                              <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-400">
+                                Adiantada · venc. {formatDateBR(item.tx.due_date)}
+                              </span>
+                            )}
                             {item.isFamily && (
                               <span className="rounded-full bg-pink-500/15 px-2 py-0.5 text-[10px] font-semibold text-pink-400">
                                 Família
@@ -1145,10 +1499,24 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-2">
                         <span className="text-sm font-bold tabular-nums">
                           {formatBRL(item.tx.amount)}
                         </span>
+                        {item.isPaid && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPayDateTx(item.tx);
+                              setEditingPayDateVal(item.tx.date);
+                            }}
+                            title="Alterar data/mês em que esta parcela foi paga"
+                            className="rounded-lg border p-1.5 opacity-75 hover:border-violet-500/50 hover:text-violet-400 hover:opacity-100"
+                            style={{ borderColor: 'var(--lh-card-border)' }}
+                          >
+                            <CalendarClock className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={async () => {
@@ -1302,37 +1670,66 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
                           className="mt-3 grid gap-1.5 border-t pt-3 sm:grid-cols-2 lg:grid-cols-3"
                           style={{ borderColor: 'var(--lh-card-border)' }}
                         >
-                          {g.items.map((item) => (
-                            <button
-                              key={item.id}
-                              type="button"
-                              onClick={async () => {
-                                if (!db) return;
-                                await toggleTransactionStatus(db, item.id);
-                                bumpDataVersion();
-                              }}
-                              className={`flex items-center justify-between rounded-xl border px-2.5 py-2 text-left text-xs transition ${
-                                item.status === 'realized'
-                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
-                                  : 'border-slate-500/20 hover:border-brand-500/40'
-                              }`}
-                            >
-                              <span className="flex items-center gap-1.5">
-                                {item.status === 'realized' ? (
-                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                                ) : (
-                                  <Clock className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                                )}
-                                <span>
-                                  {item.installment_number}/{item.installment_total} ·{' '}
-                                  {formatDateBR(item.date)}
-                                </span>
-                              </span>
-                              <span className="font-bold tabular-nums">
-                                {formatBRL(item.amount)}
-                              </span>
-                            </button>
-                          ))}
+                          {g.items.map((item) => {
+                            const advanced = isAdvancedInstallment(item);
+                            return (
+                              <div
+                                key={item.id}
+                                className={`flex items-center justify-between gap-1.5 rounded-xl border px-2.5 py-2 text-xs transition ${
+                                  item.status === 'realized'
+                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                                    : 'border-slate-500/20 hover:border-brand-500/40'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    if (!db) return;
+                                    const wasFuture =
+                                      item.status === 'planned' &&
+                                      item.date.slice(0, 7) > currentMonthISO();
+                                    await toggleTransactionStatus(db, item.id);
+                                    bumpDataVersion();
+                                    if (wasFuture) {
+                                      notify(
+                                        `Parcela ${item.installment_number}/${item.installment_total} adiantada para ${formatMonthShortBR(currentMonthISO())}!`,
+                                      );
+                                    }
+                                  }}
+                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                >
+                                  {item.status === 'realized' ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                  ) : (
+                                    <Clock className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                                  )}
+                                  <span className="truncate">
+                                    {item.installment_number}/{item.installment_total} ·{' '}
+                                    {formatDateBR(item.date)}
+                                    {advanced ? ' (Adiant.)' : ''}
+                                  </span>
+                                </button>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <span className="font-bold tabular-nums">
+                                    {formatBRL(item.amount)}
+                                  </span>
+                                  {item.status === 'realized' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingPayDateTx(item);
+                                        setEditingPayDateVal(item.date);
+                                      }}
+                                      title="Mudar data/mês em que foi paga"
+                                      className="rounded-md p-1 opacity-70 hover:bg-violet-500/15 hover:text-violet-400 hover:opacity-100"
+                                    >
+                                      <CalendarClock className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -1400,6 +1797,56 @@ export const InstallmentsTabPanel: React.FC<InstallmentsTabPanelProps> = ({
           })}
         </div>
       </section>
+      {/* Modal: Change exact payment date/month of a paid/advanced installment */}
+      {editingPayDateTx && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onClick={() => setEditingPayDateTx(null)}
+        >
+          <form
+            onSubmit={handleSaveCustomPaymentDate}
+            onClick={(e) => e.stopPropagation()}
+            className="lh-card w-full max-w-md space-y-4 shadow-2xl"
+          >
+            <div>
+              <h4 className="text-sm font-bold">Em qual data/mês você pagou esta parcela?</h4>
+              <p className="mt-1 text-xs opacity-75">
+                <strong>{editingPayDateTx.description}</strong> · {formatBRL(editingPayDateTx.amount)}
+                {editingPayDateTx.due_date && (
+                  <> · Vencimento original: {formatDateBR(editingPayDateTx.due_date)}</>
+                )}
+              </p>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium">Data em que foi paga</label>
+              <input
+                required
+                type="date"
+                value={editingPayDateVal}
+                onChange={(e) => setEditingPayDateVal(e.target.value)}
+                className="lh-input w-full"
+              />
+              <p className="mt-1 text-[11px] opacity-70">
+                Ela passará a aparecer na fatura e no financeiro do mês escolhido acima, mantendo o vencimento original registrado.
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingPayDateTx(null)}
+                className="lh-btn-secondary text-xs"
+              >
+                Cancelar
+              </button>
+              <button type="submit" className="lh-btn-primary text-xs">
+                Salvar mês de pagamento
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

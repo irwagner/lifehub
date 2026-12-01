@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   CreditCard,
   Download,
@@ -42,6 +44,7 @@ import {
   listGoals,
   listRecurringRules,
   listTransactions,
+  markTransactionsPaid,
   processDueRecurringTransactions,
   toggleTransactionStatus,
   updateRecurringRule,
@@ -67,6 +70,10 @@ import type {
   TransactionType,
 } from '../types/domain';
 import { currentMonthISO, formatBRL, formatDateBR, formatNumber, todayISO } from '../utils/format';
+import {
+  groupMonthTransactionsByCard,
+  isAdvancedInstallment,
+} from '../services/cardGrouping';
 import {
   isGoogleSheetsReady,
   loadGoogleSheetsConfig,
@@ -138,6 +145,8 @@ export const FinancePage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | TransactionType>('all');
   const [filterStatus, setFilterStatus] = useState<'all' | TransactionStatus>('all');
+  const [groupCardsInOverview, setGroupCardsInOverview] = useState(true);
+  const [expandedCardGroups, setExpandedCardGroups] = useState<Record<string, boolean>>({});
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [editTxDesc, setEditTxDesc] = useState('');
   const [editTxAmount, setEditTxAmount] = useState('');
@@ -398,10 +407,25 @@ export const FinancePage: React.FC = () => {
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       const catName = tx.category_id ? (catMap.get(tx.category_id)?.name ?? '').toLowerCase() : '';
-      if (!tx.description.toLowerCase().includes(q) && !catName.includes(q)) return false;
+      const notesLower = (tx.notes ?? '').toLowerCase();
+      if (
+        !tx.description.toLowerCase().includes(q) &&
+        !catName.includes(q) &&
+        !notesLower.includes(q)
+      ) {
+        return false;
+      }
     }
     return true;
   });
+
+  const groupedOverview = groupCardsInOverview
+    ? groupMonthTransactionsByCard(filteredTransactions)
+    : { cardGroups: [], regularTransactions: filteredTransactions };
+
+  const toggleCardAccordion = (key: string) => {
+    setExpandedCardGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   const openEditTx = (tx: Transaction) => {
     setEditingTx(tx);
@@ -676,6 +700,20 @@ export const FinancePage: React.FC = () => {
               <option value="realized">Realizado</option>
               <option value="planned">Previsto</option>
             </select>
+            <button
+              type="button"
+              onClick={() => setGroupCardsInOverview((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                groupCardsInOverview
+                  ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-400'
+                  : 'opacity-75 hover:opacity-100'
+              }`}
+              style={groupCardsInOverview ? undefined : { borderColor: 'var(--lh-card-border)' }}
+              title="Agrupar despesas de cartão por banco em blocos recolhíveis"
+            >
+              <CreditCard className="h-3.5 w-3.5" />
+              Agrupar cartões
+            </button>
           </div>
         </div>
 
@@ -687,6 +725,208 @@ export const FinancePage: React.FC = () => {
             onAction={() => openQuickAction('transaction')}
           />
         ) : (
+          <div className="space-y-4">
+            {/* Collapsible Credit Card Groups per Bank (e.g., Cartão (Caixa), Cartão (Nubank)) */}
+            {groupedOverview.cardGroups.length > 0 && (
+              <div className="space-y-2.5">
+                {groupedOverview.cardGroups.map((cg) => {
+                  const isOpen = Boolean(expandedCardGroups[cg.key]) || Boolean(searchQuery.trim());
+                  return (
+                    <div
+                      key={cg.key}
+                      className={`overflow-hidden rounded-2xl border transition ${
+                        cg.status === 'paid'
+                          ? 'border-emerald-500/30 bg-emerald-500/[0.04]'
+                          : 'border-indigo-500/25 bg-indigo-500/[0.03]'
+                      }`}
+                    >
+                      {/* Collapsed/Expandable Card Header */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
+                        <button
+                          type="button"
+                          onClick={() => toggleCardAccordion(cg.key)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                          aria-expanded={isOpen}
+                        >
+                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-500/10 text-slate-400">
+                            {isOpen ? (
+                              <ChevronDown className="h-4 w-4" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4" />
+                            )}
+                          </span>
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+                            <CreditCard className="h-4 w-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="truncate text-sm font-bold">{cg.label}</span>
+                              <span className="rounded-full bg-slate-500/15 px-2 py-0.5 text-[10px] font-semibold text-slate-400">
+                                {cg.totalCount} {cg.totalCount === 1 ? 'item' : 'itens'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {cg.status === 'paid'
+                                ? `Tudo pago neste mês (${cg.paidCount}/${cg.totalCount}) · clique na seta para ver os itens`
+                                : cg.status === 'partial'
+                                  ? `Pago ${formatBRL(cg.paidAmount)} (${cg.paidCount}/${cg.totalCount}) · Falta ${formatBRL(cg.pendingAmount)}`
+                                  : `Em aberto (${cg.pendingCount} item(ns)) · clique na seta para expandir`}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                              cg.status === 'paid'
+                                ? 'bg-emerald-500/15 text-emerald-500'
+                                : cg.status === 'partial'
+                                  ? 'bg-sky-500/15 text-sky-400'
+                                  : 'bg-amber-500/15 text-amber-500'
+                            }`}
+                          >
+                            {cg.status === 'paid' ? (
+                              <>
+                                <CheckCircle2 className="h-3 w-3" /> Pago
+                              </>
+                            ) : cg.status === 'partial' ? (
+                              <>
+                                <Clock className="h-3 w-3" /> Parcial ({cg.paidCount}/{cg.totalCount})
+                              </>
+                            ) : (
+                              <>
+                                <Clock className="h-3 w-3" /> Previsto
+                              </>
+                            )}
+                          </span>
+
+                          {cg.pendingCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!db) return;
+                                const ids = cg.items
+                                  .filter((t) => t.status === 'planned')
+                                  .map((t) => t.id);
+                                const count = await markTransactionsPaid(db, ids);
+                                bumpDataVersion();
+                                notify(`${cg.label}: ${count} item(ns) marcado(s) como pago(s)!`);
+                              }}
+                              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                            >
+                              Pagar fatura
+                            </button>
+                          )}
+
+                          <span className="text-sm font-bold tabular-nums text-rose-500">
+                            -{formatBRL(cg.totalAmount)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Expanded Card Items */}
+                      {isOpen && (
+                        <div
+                          className="border-t px-3 py-2.5"
+                          style={{ borderColor: 'var(--lh-card-border)' }}
+                        >
+                          <div className="overflow-x-auto">
+                            <table className="lh-table">
+                              <thead>
+                                <tr>
+                                  <th className="py-1.5 pr-3">Data</th>
+                                  <th className="py-1.5 pr-3">Compra / Parcela</th>
+                                  <th className="py-1.5 pr-3">Categoria</th>
+                                  <th className="py-1.5 pr-3">Status</th>
+                                  <th className="py-1.5 pr-3 text-right">Valor</th>
+                                  <th className="py-1.5 text-right">Ações</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {cg.items.map((tx) => {
+                                  const advanced = isAdvancedInstallment(tx);
+                                  return (
+                                    <tr key={tx.id}>
+                                      <td className="py-2 pr-3 font-mono text-xs">
+                                        {formatDateBR(tx.date)}
+                                      </td>
+                                      <td className="py-2 pr-3 font-medium">
+                                        <span>{tx.description}</span>
+                                        {advanced && tx.due_date && (
+                                          <span className="ml-2 rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-400">
+                                            Adiantada (venc. {formatDateBR(tx.due_date)})
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="py-2 pr-3 text-xs text-slate-500">
+                                        {tx.category_id ? (catMap.get(tx.category_id)?.name ?? '—') : '—'}
+                                      </td>
+                                      <td className="py-2 pr-3">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            if (!db) return;
+                                            await toggleTransactionStatus(db, tx.id);
+                                            bumpDataVersion();
+                                          }}
+                                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                                            tx.status === 'realized'
+                                              ? 'bg-emerald-500/15 text-emerald-500'
+                                              : 'bg-amber-500/15 text-amber-500'
+                                          }`}
+                                        >
+                                          {tx.status === 'realized' ? (
+                                            <CheckCircle2 className="h-3 w-3" />
+                                          ) : (
+                                            <Clock className="h-3 w-3" />
+                                          )}
+                                          {tx.status === 'realized' ? 'Pago' : 'Previsto'}
+                                        </button>
+                                      </td>
+                                      <td className="py-2 pr-3 text-right font-semibold tabular-nums text-rose-500">
+                                        -{formatBRL(tx.amount)}
+                                      </td>
+                                      <td className="py-2 text-right">
+                                        <div className="inline-flex items-center gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => openEditTx(tx)}
+                                            className="text-slate-400 hover:text-brand-500"
+                                            aria-label="Editar lançamento"
+                                          >
+                                            <Pencil className="h-3.5 w-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              if (!db) return;
+                                              await deleteTransaction(db, tx.id);
+                                              bumpDataVersion();
+                                              notify('Transação excluída.');
+                                            }}
+                                            className="text-slate-400 hover:text-rose-500"
+                                            aria-label="Excluir lançamento"
+                                          >
+                                            <Trash2 className="h-4 w-4" />
+                                          </button>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Regular (non-card) transactions table */}
+            {groupedOverview.regularTransactions.length > 0 && (
           <div className="overflow-x-auto">
             <table className="lh-table">
               <thead>
@@ -701,11 +941,18 @@ export const FinancePage: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {filteredTransactions.map((tx) => (
+                {groupedOverview.regularTransactions.map((tx) => {
+                  const advanced = isAdvancedInstallment(tx);
+                  return (
                   <tr key={tx.id}>
                     <td className="py-2.5 pr-3 font-mono text-xs">{formatDateBR(tx.date)}</td>
                     <td className="py-2.5 pr-3 font-medium">
                       {tx.description}
+                      {advanced && tx.due_date && (
+                        <span className="ml-2 rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-400">
+                          Adiantada (venc. {formatDateBR(tx.due_date)})
+                        </span>
+                      )}
                       {tx.source_type !== 'outros' && (
                         <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] uppercase text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                           {tx.source_type}
@@ -778,9 +1025,12 @@ export const FinancePage: React.FC = () => {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
+          </div>
+            )}
           </div>
         )}
       </section>

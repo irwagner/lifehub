@@ -7,10 +7,13 @@ import {
   CalendarDays,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Circle,
   Cloud,
   CloudOff,
   Copy,
+  CreditCard,
   Eye,
   EyeOff,
   Heart,
@@ -50,6 +53,7 @@ import {
   markNextInstallmentPaid,
   markTransactionsPaid,
   processDueRecurringTransactions,
+  reconcileAdvancedInstallments,
   toggleTransactionStatus,
   updateRecurringRule,
 } from '../repositories/financeRepo';
@@ -102,6 +106,11 @@ import {
   groupInstallmentTransactions,
   shiftMonthISO,
 } from '../components/InstallmentsTabPanel';
+import {
+  COMMON_CARD_BANKS,
+  groupMonthTransactionsByCard,
+  isAdvancedInstallment,
+} from '../services/cardGrouping';
 import { CURRENT_APP_VERSION } from '../services/updater';
 import {
   EVENT_CATEGORY_META,
@@ -169,10 +178,12 @@ export const MobileApp: React.FC = () => {
   const [familyHub, setFamilyHub] = useState<FamilyHubDocument | null>(() => loadCachedFamilyHub());
   const [familyBusy, setFamilyBusy] = useState(false);
   const [instDesc, setInstDesc] = useState('');
+  const [instIssuer, setInstIssuer] = useState('');
   const [instParcelVal, setInstParcelVal] = useState('');
   const [instCount, setInstCount] = useState('6');
   const [instDate, setInstDate] = useState(todayISO());
   const [instKind, setInstKind] = useState<'[Cartão]' | '[Moto]' | '[Seguro]' | '[Parcelado]'>('[Cartão]');
+  const [mobileExpandedCards, setMobileExpandedCards] = useState<Record<string, boolean>>({});
   const [editingRec, setEditingRec] = useState<RecurringRule | null>(null);
   const [editRecDesc, setEditRecDesc] = useState('');
   const [editRecType, setEditRecType] = useState<'income' | 'expense'>('expense');
@@ -1410,6 +1421,10 @@ export const MobileApp: React.FC = () => {
                       const countNum = Math.min(120, Math.max(1, Math.round(Number(instCount) || 1)));
                       const due = instDate || todayISO();
                       if (!(parcelNum > 0) || !instDesc.trim()) return;
+                      const resolvedNotes =
+                        instKind === '[Cartão]' && instIssuer.trim()
+                          ? `[Cartão: ${instIssuer.trim()}]`
+                          : instKind;
                       await createTransaction(db, {
                         account_id: accounts[0]?.id ?? 'acc_principal',
                         category_id: null,
@@ -1422,9 +1437,10 @@ export const MobileApp: React.FC = () => {
                         status: 'planned',
                         installments: countNum,
                         force_installment_group: true,
-                        notes: instKind,
+                        notes: resolvedNotes,
                       });
                       setInstDesc('');
+                      setInstIssuer('');
                       setInstParcelVal('');
                       await refreshData(db);
                       scheduleAutoSync();
@@ -1456,6 +1472,32 @@ export const MobileApp: React.FC = () => {
                       placeholder="Ex.: Conta cartão, Roupa, Moto, Seguro..."
                       className={input}
                     />
+                    {instKind === '[Cartão]' && (
+                      <div className="space-y-1.5">
+                        <input
+                          value={instIssuer}
+                          onChange={(e) => setInstIssuer(e.target.value)}
+                          placeholder="Qual banco/cartão? (Ex.: Caixa, Nubank, Inter)"
+                          className={input}
+                        />
+                        <div className="flex flex-wrap gap-1">
+                          {COMMON_CARD_BANKS.slice(0, 6).map((b) => (
+                            <button
+                              key={b}
+                              type="button"
+                              onClick={() => setInstIssuer(b)}
+                              className={`rounded-lg px-2 py-0.5 text-[10px] font-bold ${
+                                instIssuer.toLowerCase() === b.toLowerCase()
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'bg-slate-100 text-slate-600 dark:bg-white/[0.06] dark:text-slate-300'
+                              }`}
+                            >
+                              {b}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <div className="grid grid-cols-3 gap-2">
                       <select
                         value={instKind}
@@ -1727,7 +1769,17 @@ export const MobileApp: React.FC = () => {
               );
             })()}
 
-            {finSubTab === 'overview' && (
+            {finSubTab === 'overview' && (() => {
+              const curMonth = todayISO().slice(0, 7);
+              const monthTxs = transactions.filter((t) => t.date.startsWith(curMonth));
+              const groupedMonth = groupMonthTransactionsByCard(monthTxs);
+              const futurePaidCount = transactions.filter(
+                (t) =>
+                  Boolean(t.installment_group_id) &&
+                  t.status === 'realized' &&
+                  t.date.slice(0, 7) > curMonth,
+              ).length;
+              return (
               <>
             <section className="rounded-2xl bg-gradient-to-br from-indigo-600 to-sky-600 p-5 text-white shadow-lg">
               <p className="text-xs font-medium opacity-85">Saldo Registrado Total</p>
@@ -1750,6 +1802,124 @@ export const MobileApp: React.FC = () => {
               </div>
             </section>
 
+            {futurePaidCount > 0 && (
+              <section className="rounded-2xl border border-violet-500/35 bg-violet-500/10 p-3.5 text-xs">
+                <p className="font-bold text-violet-400">
+                  {futurePaidCount} parcela(s) adiantada(s) ainda estão em meses futuros
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!db) return;
+                    const moved = await reconcileAdvancedInstallments(db, todayISO());
+                    await refreshData(db);
+                    scheduleAutoSync();
+                    showToast(`${moved} parcela(s) movida(s) para o mês pago!`);
+                  }}
+                  className="mt-2 w-full rounded-xl bg-violet-600 py-2 font-bold text-white"
+                >
+                  Trazer para o mês em que paguei
+                </button>
+              </section>
+            )}
+
+            {groupedMonth.cardGroups.length > 0 && (
+              <section className={`${card} space-y-2.5`}>
+                <h2 className="text-sm font-bold">
+                  Cartões em {formatMonthShortBR(curMonth)}
+                </h2>
+                {groupedMonth.cardGroups.map((cg) => {
+                  const isOpen = Boolean(mobileExpandedCards[cg.key]);
+                  return (
+                    <div
+                      key={cg.key}
+                      className={`overflow-hidden rounded-xl border ${
+                        cg.status === 'paid'
+                          ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
+                          : 'border-indigo-500/25 bg-slate-50 dark:bg-white/[0.04]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMobileExpandedCards((prev) => ({
+                            ...prev,
+                            [cg.key]: !prev[cg.key],
+                          }))
+                        }
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          {isOpen ? (
+                            <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                          )}
+                          <CreditCard className="h-4 w-4 shrink-0 text-indigo-400" />
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-bold">{cg.label}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {cg.totalCount} item(ns) ·{' '}
+                              {cg.status === 'paid'
+                                ? 'Pago ✓'
+                                : cg.status === 'partial'
+                                  ? `Parcial (${cg.paidCount}/${cg.totalCount})`
+                                  : 'Em aberto'}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="shrink-0 text-sm font-bold tabular-nums text-rose-500">
+                          -{formatBRL(cg.totalAmount)}
+                        </span>
+                      </button>
+
+                      {isOpen && (
+                        <div className="space-y-1.5 border-t border-slate-200/60 px-3 py-2 dark:border-white/10">
+                          {cg.items.map((tx) => (
+                            <div
+                              key={tx.id}
+                              className="flex items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold">{tx.description}</p>
+                                <p className="text-[10px] text-slate-500">
+                                  {formatDateBR(tx.date)}
+                                  {isAdvancedInstallment(tx) && tx.due_date
+                                    ? ` · Adiant. (venc. ${formatDateBR(tx.due_date)})`
+                                    : ''}
+                                </p>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <span className="font-bold tabular-nums">
+                                  {formatBRL(tx.amount)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    if (!db) return;
+                                    await toggleTransactionStatus(db, tx.id);
+                                    await refreshData(db);
+                                    scheduleAutoSync();
+                                  }}
+                                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                    tx.status === 'realized'
+                                      ? 'bg-emerald-500/20 text-emerald-500'
+                                      : 'bg-amber-500/20 text-amber-500'
+                                  }`}
+                                >
+                                  {tx.status === 'realized' ? 'Pago' : 'Aberto'}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+
             <section className={card}>
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-sm font-bold">Últimos Lançamentos</h2>
@@ -1767,7 +1937,10 @@ export const MobileApp: React.FC = () => {
                 </p>
               ) : (
                 <ul className="space-y-2">
-                  {transactions.slice(0, 20).map((tx) => (
+                  {transactions
+                    .filter((tx) => !groupedMonth.cardGroups.some((cg) => cg.items.some((i) => i.id === tx.id)))
+                    .slice(0, 20)
+                    .map((tx) => (
                     <li
                       key={tx.id}
                       className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2.5 dark:bg-white/[0.04]"
@@ -1875,7 +2048,8 @@ export const MobileApp: React.FC = () => {
               )}
             </section>
               </>
-            )}
+              );
+            })()}
           </>
         )}
 

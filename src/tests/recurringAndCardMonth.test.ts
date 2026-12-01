@@ -9,12 +9,20 @@ import {
   createRecurringRule,
   createTransaction,
   generateMonthlyRecurringTransactions,
+  getMonthlyFinanceSummary,
   listAccounts,
   listTransactions,
+  markNextInstallmentPaid,
   markTransactionsPaid,
   processDueRecurringTransactions,
+  reconcileAdvancedInstallments,
+  setTransactionPaymentDate,
   toggleTransactionStatus,
 } from '../repositories/financeRepo';
+import {
+  groupMonthTransactionsByCard,
+  isAdvancedInstallment,
+} from '../services/cardGrouping';
 
 describe('Baixa automática de gastos fixos no vencimento + Fatura mensal na aba Cartão', () => {
   it('lança e desconta automaticamente gastos fixos no dia do vencimento (hoje) mantendo futuros como previstos', async () => {
@@ -201,6 +209,145 @@ describe('Baixa automática de gastos fixos no vencimento + Fatura mensal na aba
     expect(formatMonthLabelBR('2026-12')).toBe('Dezembro de 2026');
     expect(shiftMonthISO('2026-12', 1)).toBe('2027-01');
     expect(shiftMonthISO('2026-01', -1)).toBe('2025-12');
+
+    await db.close();
+  });
+
+  it('move parcela adiantada para o mês em que foi paga preservando vencimento original e reconcilia parcelas já adiantadas', async () => {
+    const db = await createInMemoryTestDatabase();
+
+    // Compra 3x começando em Dez/2026: 1/3 (2026-12), 2/3 (2027-01), 3/3 (2027-02)
+    await createTransaction(db, {
+      account_id: 'acc_principal',
+      category_id: null,
+      type: 'expense',
+      source_type: 'outros',
+      description: 'Celular Novo',
+      amount: 600,
+      date: '2026-12-10',
+      status: 'realized',
+      installments: 3,
+      notes: '[Cartão: Caixa]',
+    });
+
+    const initialTxs = await listTransactions(db);
+    const groupId = initialTxs[0].installment_group_id!;
+
+    // Usuário adianta a parcela 2/3 (que vencia em 2027-01-10) pagando em 2026-12-01
+    const advanced = await markNextInstallmentPaid(db, groupId, {
+      paymentDateISO: '2026-12-01',
+    });
+    expect(advanced).not.toBeNull();
+    expect(advanced!.date).toBe('2026-12-01');
+    expect(advanced!.due_date).toBe('2027-01-10');
+    expect(isAdvancedInstallment(advanced!)).toBe(true);
+
+    // Ela agora aparece na fatura e no financeiro de Dezembro/2026!
+    const allAfterAdvance = await listTransactions(db);
+    const decStmt = buildMonthlyCardStatement(allAfterAdvance, '2026-12');
+    expect(decStmt.totalCount).toBe(2);
+    expect(decStmt.paidAmount).toBe(400);
+
+    const decSummary = await getMonthlyFinanceSummary(db, '2026-12');
+    expect(decSummary.realizedExpense).toBe(400);
+
+    // Desmarcar volta para o mês de vencimento original (2027-01-10)
+    await toggleTransactionStatus(db, advanced!.id, { paymentDateISO: '2026-12-01' });
+    const afterUndo = (await listTransactions(db)).find((t) => t.id === advanced!.id)!;
+    expect(afterUndo.status).toBe('planned');
+    expect(afterUndo.date).toBe('2027-01-10');
+
+    // Simula parcela 3/3 que foi marcada como paga anteriormente (antes da v0.6.2) ficando presa em 2027-02-10
+    const p3 = (await listTransactions(db)).find((t) => t.installment_number === 3)!;
+    await db.execute(
+      `UPDATE transactions SET status = 'realized', updated_at = '2026-11-28T15:00:00.000Z' WHERE id = ?`,
+      [p3.id],
+    );
+
+    // Reconciliação traz automaticamente para o mês em que foi paga (2026-11-28)
+    const movedCount = await reconcileAdvancedInstallments(db, '2026-12-01');
+    expect(movedCount).toBe(1);
+    const p3Reconciled = (await listTransactions(db)).find((t) => t.id === p3.id)!;
+    expect(p3Reconciled.date).toBe('2026-11-28');
+    expect(p3Reconciled.due_date).toBe('2027-02-10');
+
+    // Usuário também pode escolher manualmente o mês pago de qualquer parcela
+    await setTransactionPaymentDate(db, p3.id, '2026-12-01');
+    const p3Custom = (await listTransactions(db)).find((t) => t.id === p3.id)!;
+    expect(p3Custom.date).toBe('2026-12-01');
+    expect(p3Custom.due_date).toBe('2027-02-10');
+
+    await db.close();
+  });
+
+  it('agrupa despesas de cartão por banco (ex.: Cartão (Caixa)) sem misturar com lançamentos comuns', async () => {
+    const db = await createInMemoryTestDatabase();
+
+    // 2 compras no Cartão Caixa (1 paga, 1 pendente)
+    await createTransaction(db, {
+      account_id: 'acc_principal',
+      type: 'expense',
+      description: 'Supermercado',
+      amount: 250,
+      date: '2026-12-02',
+      status: 'realized',
+      installments: 1,
+      force_installment_group: true,
+      notes: '[Cartão: Caixa]',
+    });
+    await createTransaction(db, {
+      account_id: 'acc_principal',
+      type: 'expense',
+      description: 'Farmácia',
+      amount: 80,
+      date: '2026-12-05',
+      status: 'planned',
+      installments: 1,
+      force_installment_group: true,
+      notes: '[Cartão: Caixa]',
+    });
+
+    // 1 compra no Cartão Nubank já paga
+    await createTransaction(db, {
+      account_id: 'acc_principal',
+      type: 'expense',
+      description: 'Streaming',
+      amount: 45,
+      date: '2026-12-03',
+      status: 'realized',
+      installments: 1,
+      force_installment_group: true,
+      notes: '[Cartão: Nubank]',
+    });
+
+    // Despesa comum mencionando "Caixa" (PIX normal) NÃO deve entrar no grupo Cartão (Caixa)
+    await createTransaction(db, {
+      account_id: 'acc_principal',
+      type: 'expense',
+      description: 'Pix Caixa Econômica',
+      amount: 100,
+      date: '2026-12-01',
+      status: 'realized',
+    });
+
+    const decTxs = await listTransactions(db, { month: '2026-12' });
+    const grouped = groupMonthTransactionsByCard(decTxs);
+
+    expect(grouped.cardGroups).toHaveLength(2);
+    expect(grouped.regularTransactions).toHaveLength(1);
+    expect(grouped.regularTransactions[0].description).toBe('Pix Caixa Econômica');
+
+    const caixa = grouped.cardGroups.find((g) => g.label === 'Cartão (Caixa)')!;
+    expect(caixa.totalCount).toBe(2);
+    expect(caixa.totalAmount).toBe(330);
+    expect(caixa.paidAmount).toBe(250);
+    expect(caixa.pendingAmount).toBe(80);
+    expect(caixa.status).toBe('partial');
+
+    const nubank = grouped.cardGroups.find((g) => g.label === 'Cartão (Nubank)')!;
+    expect(nubank.totalCount).toBe(1);
+    expect(nubank.totalAmount).toBe(45);
+    expect(nubank.status).toBe('paid');
 
     await db.close();
   });

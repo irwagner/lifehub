@@ -259,18 +259,40 @@ export async function createTransaction(
 export async function toggleTransactionStatus(
   db: SqlExecutor,
   id: string,
+  options?: { paymentDateISO?: string },
 ): Promise<void> {
-  const rows = await db.select<Pick<Transaction, 'status' | 'external_hash'>>(
-    'SELECT status, external_hash FROM transactions WHERE id = ?',
+  const rows = await db.select<
+    Pick<Transaction, 'status' | 'external_hash' | 'installment_group_id' | 'date' | 'due_date'>
+  >(
+    'SELECT status, external_hash, installment_group_id, date, due_date FROM transactions WHERE id = ?',
     [id],
   );
   if (rows.length === 0) return;
-  const nextStatus: TransactionStatus = rows[0].status === 'realized' ? 'planned' : 'realized';
+  const row = rows[0];
+  const nextStatus: TransactionStatus = row.status === 'realized' ? 'planned' : 'realized';
+  const now = new Date().toISOString();
+  const paymentDate = options?.paymentDateISO ?? todayISO();
+
+  // If advancing a future-month installment, move `date` to the payment date while preserving original `due_date`.
+  // If undoing back to 'planned', restore original `due_date`.
+  let nextDate = row.date;
+  let nextDueDate = row.due_date;
+  if (row.installment_group_id) {
+    if (nextStatus === 'realized') {
+      if (row.date.slice(0, 7) > paymentDate.slice(0, 7)) {
+        nextDueDate = row.due_date ?? row.date;
+        nextDate = paymentDate;
+      }
+    } else if (row.due_date && row.due_date !== row.date) {
+      nextDate = row.due_date;
+    }
+  }
+
   await db.execute(
-    'UPDATE transactions SET status = ?, updated_at = ? WHERE id = ?',
-    [nextStatus, new Date().toISOString(), id],
+    'UPDATE transactions SET status = ?, date = ?, due_date = ?, updated_at = ? WHERE id = ?',
+    [nextStatus, nextDate, nextDueDate ?? null, now, id],
   );
-  const extHash = rows[0].external_hash;
+  const extHash = row.external_hash;
   if (extHash && extHash.startsWith('rec_')) {
     const manualUnpaid = readHashSet(RECURRING_MANUAL_UNPAID_KEY);
     if (nextStatus === 'planned') {
@@ -300,20 +322,119 @@ export async function deleteTransaction(db: SqlExecutor, id: string): Promise<vo
 export async function markTransactionsPaid(
   db: SqlExecutor,
   ids: string[],
+  options?: { paymentDateISO?: string; moveFutureToPaymentDate?: boolean },
 ): Promise<number> {
   if (ids.length === 0) return 0;
   const now = new Date().toISOString();
+  const paymentDate = options?.paymentDateISO ?? todayISO();
+  const moveFuture = options?.moveFutureToPaymentDate ?? false;
   let updated = 0;
   await db.transaction(async (tx) => {
     for (const id of ids) {
-      const res = await tx.execute(
-        `UPDATE transactions SET status = 'realized', updated_at = ? WHERE id = ? AND status = 'planned'`,
-        [now, id],
-      );
-      if (res.rowsAffected > 0) updated++;
+      if (moveFuture) {
+        const rows = await tx.select<
+          Pick<Transaction, 'status' | 'installment_group_id' | 'date' | 'due_date'>
+        >(
+          'SELECT status, installment_group_id, date, due_date FROM transactions WHERE id = ?',
+          [id],
+        );
+        const row = rows[0];
+        if (!row || row.status !== 'planned') continue;
+        const shouldMove =
+          Boolean(row.installment_group_id) && row.date.slice(0, 7) > paymentDate.slice(0, 7);
+        const nextDate = shouldMove ? paymentDate : row.date;
+        const nextDueDate = shouldMove ? (row.due_date ?? row.date) : row.due_date;
+        const res = await tx.execute(
+          `UPDATE transactions SET status = 'realized', date = ?, due_date = ?, updated_at = ? WHERE id = ? AND status = 'planned'`,
+          [nextDate, nextDueDate ?? null, now, id],
+        );
+        if (res.rowsAffected > 0) updated++;
+      } else {
+        const res = await tx.execute(
+          `UPDATE transactions SET status = 'realized', updated_at = ? WHERE id = ? AND status = 'planned'`,
+          [now, id],
+        );
+        if (res.rowsAffected > 0) updated++;
+      }
     }
   });
   return updated;
+}
+
+/**
+ * Explicitly moves an installment's accounting/payment date (e.g. when advancing a parcel into another month),
+ * preserving its original due date in `due_date`.
+ */
+export async function setTransactionPaymentDate(
+  db: SqlExecutor,
+  id: string,
+  paymentDateISO: string,
+): Promise<Transaction | null> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDateISO)) {
+    throw new Error('Data de pagamento inválida.');
+  }
+  const rows = await db.select<Transaction>('SELECT * FROM transactions WHERE id = ?', [id]);
+  if (rows.length === 0) return null;
+  const target = rows[0];
+  const preservedDue = target.due_date ?? target.date;
+  const now = new Date().toISOString();
+  await db.execute(
+    `UPDATE transactions
+     SET status = 'realized', date = ?, due_date = ?, updated_at = ?
+     WHERE id = ?`,
+    [paymentDateISO, preservedDue, now, id],
+  );
+  const updated = await db.select<Transaction>('SELECT * FROM transactions WHERE id = ?', [id]);
+  return updated[0] ?? null;
+}
+
+/**
+ * Reconciles previously advanced installments that are already marked 'realized'
+ * but still sit in a future month (`date > currentMonth`), moving each one to the
+ * actual month/date it was marked paid (`updated_at` or `todayDateISO`) while
+ * preserving the original due date in `due_date`.
+ */
+export async function reconcileAdvancedInstallments(
+  db: SqlExecutor,
+  todayDateISO: string = todayISO(),
+  overridePaymentDateISO?: string,
+): Promise<number> {
+  const currentMonth = todayDateISO.slice(0, 7);
+  const futurePaid = await db.select<Transaction>(
+    `SELECT * FROM transactions
+     WHERE installment_group_id IS NOT NULL
+       AND status = 'realized'
+       AND substr(date, 1, 7) > ?`,
+    [currentMonth],
+  );
+  if (futurePaid.length === 0) return 0;
+
+  const now = new Date().toISOString();
+  let moved = 0;
+  await db.transaction(async (tx) => {
+    for (const item of futurePaid) {
+      const updatedDate =
+        item.updated_at && /^\d{4}-\d{2}-\d{2}/.test(item.updated_at)
+          ? item.updated_at.slice(0, 10)
+          : '';
+      const targetPayDate =
+        overridePaymentDateISO && /^\d{4}-\d{2}-\d{2}$/.test(overridePaymentDateISO)
+          ? overridePaymentDateISO
+          : updatedDate && updatedDate.slice(0, 7) <= currentMonth
+            ? updatedDate
+            : todayDateISO;
+      const preservedDue = item.due_date ?? item.date;
+
+      await tx.execute(
+        `UPDATE transactions
+         SET date = ?, due_date = ?, updated_at = ?
+         WHERE id = ?`,
+        [targetPayDate, preservedDue, now, item.id],
+      );
+      moved++;
+    }
+  });
+  return moved;
 }
 
 export async function deleteInstallmentGroup(db: SqlExecutor, groupId: string): Promise<number> {
@@ -333,6 +454,7 @@ export async function deleteInstallmentGroup(db: SqlExecutor, groupId: string): 
 export async function markNextInstallmentPaid(
   db: SqlExecutor,
   groupId: string,
+  options?: { paymentDateISO?: string },
 ): Promise<Transaction | null> {
   const rows = await db.select<Transaction>(
     `SELECT * FROM transactions
@@ -344,11 +466,15 @@ export async function markNextInstallmentPaid(
   if (rows.length === 0) return null;
   const target = rows[0];
   const now = new Date().toISOString();
-  await db.execute('UPDATE transactions SET status = ?, updated_at = ? WHERE id = ?', [
-    'realized',
-    now,
-    target.id,
-  ]);
+  const paymentDate = options?.paymentDateISO ?? todayISO();
+  const isAdvancingFuture = target.date.slice(0, 7) > paymentDate.slice(0, 7);
+  const nextDate = isAdvancingFuture ? paymentDate : target.date;
+  const nextDueDate = isAdvancingFuture ? (target.due_date ?? target.date) : target.due_date;
+
+  await db.execute(
+    'UPDATE transactions SET status = ?, date = ?, due_date = ?, updated_at = ? WHERE id = ?',
+    ['realized', nextDate, nextDueDate ?? null, now, target.id],
+  );
   const updated = await db.select<Transaction>('SELECT * FROM transactions WHERE id = ?', [
     target.id,
   ]);
