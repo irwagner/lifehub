@@ -48,6 +48,9 @@ import {
   listRecurringRules,
   listTransactions,
   markNextInstallmentPaid,
+  markTransactionsPaid,
+  processDueRecurringTransactions,
+  toggleTransactionStatus,
   updateRecurringRule,
 } from '../repositories/financeRepo';
 import { logHabitSession } from '../repositories/habitsRepo';
@@ -93,7 +96,12 @@ import {
   type FamilyFinanceConfig,
   type FamilyHubDocument,
 } from '../services/familyFinanceSync';
-import { groupInstallmentTransactions } from '../components/InstallmentsTabPanel';
+import {
+  buildMonthlyCardStatement,
+  formatMonthShortBR,
+  groupInstallmentTransactions,
+  shiftMonthISO,
+} from '../components/InstallmentsTabPanel';
 import { CURRENT_APP_VERSION } from '../services/updater';
 import {
   EVENT_CATEGORY_META,
@@ -153,6 +161,9 @@ export const MobileApp: React.FC = () => {
   });
   const [tab, setTab] = useState<MobileTab>('today');
   const [finSubTab, setFinSubTab] = useState<'overview' | 'installments' | 'family'>('overview');
+  const [cardMonth, setCardMonth] = useState<string>(() => todayISO().slice(0, 7));
+  const [cardViewMode, setCardViewMode] = useState<'monthly' | 'all'>('monthly');
+  const [cardStatusFilter, setCardStatusFilter] = useState<'all' | 'paid' | 'pending'>('all');
   const [sheet, setSheet] = useState<QuickSheetKind>(null);
   const [familyCfg, setFamilyCfg] = useState<FamilyFinanceConfig>(() => loadFamilyFinanceConfig());
   const [familyHub, setFamilyHub] = useState<FamilyHubDocument | null>(() => loadCachedFamilyHub());
@@ -420,6 +431,11 @@ export const MobileApp: React.FC = () => {
     (async () => {
       const database = await getDatabase();
       if (!active) return;
+      try {
+        await processDueRecurringTransactions(database, todayISO());
+      } catch {
+        // non-fatal
+      }
       setDb(database);
       await refreshData(database);
       setLoading(false);
@@ -1213,14 +1229,177 @@ export const MobileApp: React.FC = () => {
             {finSubTab === 'installments' && (() => {
               const groups = groupInstallmentTransactions(transactions);
               const totalRemaining = groups.reduce((acc, g) => acc + g.remainingAmount, 0);
+              const monthStmt = buildMonthlyCardStatement(transactions, cardMonth, {
+                status: cardStatusFilter,
+              });
               return (
                 <>
                   <section className="rounded-2xl bg-gradient-to-br from-violet-600 to-indigo-700 p-5 text-white shadow-lg">
-                    <p className="text-xs font-medium opacity-85">Total Restante em Parcelados</p>
-                    <p className="mt-1 text-3xl font-bold tabular-nums">{formatBRL(totalRemaining)}</p>
-                    <p className="mt-1 text-xs opacity-80">
-                      {groups.filter((g) => g.remainingCount > 0).length} parcelamento(s) ativo(s)
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-medium opacity-85">
+                        {cardViewMode === 'monthly'
+                          ? `Fatura de ${formatMonthShortBR(cardMonth)}`
+                          : 'Total Restante em Parcelados'}
+                      </p>
+                      {cardViewMode === 'monthly' && monthStmt.isFullyPaid && (
+                        <span className="rounded-full bg-emerald-400/25 px-2 py-0.5 text-[10px] font-bold text-emerald-100">
+                          Quitada ✓
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-3xl font-bold tabular-nums">
+                      {formatBRL(cardViewMode === 'monthly' ? monthStmt.totalAmount : totalRemaining)}
                     </p>
+                    <p className="mt-1 text-xs opacity-85">
+                      {cardViewMode === 'monthly'
+                        ? `Pago ${formatBRL(monthStmt.paidAmount)} (${monthStmt.paidCount}) · Falta ${formatBRL(monthStmt.pendingAmount)} (${monthStmt.pendingCount})`
+                        : `${groups.filter((g) => g.remainingCount > 0).length} parcelamento(s) ativo(s)`}
+                    </p>
+                  </section>
+
+                  <section className={`${card} space-y-3`}>
+                    <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 text-xs font-bold dark:bg-white/[0.05]">
+                      <button
+                        type="button"
+                        onClick={() => setCardViewMode('monthly')}
+                        className={`rounded-lg py-1.5 transition ${
+                          cardViewMode === 'monthly'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Só {formatMonthShortBR(cardMonth)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCardViewMode('all')}
+                        className={`rounded-lg py-1.5 transition ${
+                          cardViewMode === 'all'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Todos ({groups.length})
+                      </button>
+                    </div>
+
+                    {cardViewMode === 'monthly' && (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setCardMonth((m) => shiftMonthISO(m, -1))}
+                            className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-white/10"
+                          >
+                            ◀
+                          </button>
+                          <input
+                            type="month"
+                            value={cardMonth}
+                            onChange={(e) => e.target.value && setCardMonth(e.target.value)}
+                            className="rounded-xl border border-slate-200 bg-transparent px-2.5 py-1.5 text-xs font-bold dark:border-white/10"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setCardMonth((m) => shiftMonthISO(m, 1))}
+                            className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-white/10"
+                          >
+                            ▶
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-1.5 text-[11px] font-bold">
+                          {[
+                            { id: 'all' as const, label: `Todos (${monthStmt.totalCount})` },
+                            { id: 'paid' as const, label: `Pagos (${monthStmt.paidCount})` },
+                            { id: 'pending' as const, label: `A pagar (${monthStmt.pendingCount})` },
+                          ].map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setCardStatusFilter(opt.id)}
+                              className={`rounded-lg py-1.5 transition ${
+                                cardStatusFilter === opt.id
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'bg-slate-100 text-slate-600 dark:bg-white/[0.06] dark:text-slate-300'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {monthStmt.pendingCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!db) return;
+                              const ids = monthStmt.allItems
+                                .filter((i) => !i.isPaid)
+                                .map((i) => i.tx.id);
+                              const n = await markTransactionsPaid(db, ids);
+                              await refreshData(db);
+                              scheduleAutoSync();
+                              showToast(`${n} item(ns) de ${formatMonthShortBR(cardMonth)} pago(s)!`);
+                            }}
+                            className="w-full rounded-xl bg-emerald-600 py-2 text-xs font-bold text-white"
+                          >
+                            Pagar tudo de {formatMonthShortBR(cardMonth)} ({formatBRL(monthStmt.pendingAmount)})
+                          </button>
+                        )}
+
+                        {monthStmt.items.length === 0 ? (
+                          <p className="py-4 text-center text-xs text-slate-500">
+                            Nenhum lançamento neste filtro em {formatMonthShortBR(cardMonth)}.
+                          </p>
+                        ) : (
+                          <ul className="space-y-2">
+                            {monthStmt.items.map((item) => (
+                              <li
+                                key={item.tx.id}
+                                className={`flex items-center justify-between gap-2 rounded-xl p-3 ${
+                                  item.isPaid
+                                    ? 'border border-emerald-500/25 bg-emerald-500/[0.07]'
+                                    : 'bg-slate-50 dark:bg-white/[0.04]'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <p className="truncate text-sm font-bold">{item.title}</p>
+                                  <p className="text-[11px] text-slate-500">
+                                    {item.installmentTotal === 1
+                                      ? '1x'
+                                      : `${item.installmentNumber}/${item.installmentTotal}`}{' '}
+                                    · {formatDateBR(item.tx.date)}
+                                    {item.issuer ? ` · ${item.issuer}` : ''}
+                                  </p>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <span className="text-xs font-bold tabular-nums">
+                                    {formatBRL(item.tx.amount)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (!db) return;
+                                      await toggleTransactionStatus(db, item.tx.id);
+                                      await refreshData(db);
+                                      scheduleAutoSync();
+                                    }}
+                                    className={`rounded-lg px-2 py-1 text-[11px] font-bold ${
+                                      item.isPaid
+                                        ? 'bg-emerald-500/20 text-emerald-500'
+                                        : 'bg-amber-500/20 text-amber-500'
+                                    }`}
+                                  >
+                                    {item.isPaid ? 'Pago ✓' : 'Pendente'}
+                                  </button>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </>
+                    )}
                   </section>
 
                   <form
@@ -1332,6 +1511,7 @@ export const MobileApp: React.FC = () => {
                     </button>
                   </form>
 
+                  {cardViewMode === 'all' && (
                   <section className={card}>
                     <h2 className="mb-3 text-sm font-bold">Meus Parcelamentos ({groups.length})</h2>
                     {groups.length === 0 ? (
@@ -1397,6 +1577,7 @@ export const MobileApp: React.FC = () => {
                       </ul>
                     )}
                   </section>
+                  )}
                 </>
               );
             })()}

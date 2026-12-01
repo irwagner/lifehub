@@ -42,6 +42,7 @@ import {
   listGoals,
   listRecurringRules,
   listTransactions,
+  processDueRecurringTransactions,
   toggleTransactionStatus,
   updateRecurringRule,
   updateTransaction,
@@ -65,7 +66,7 @@ import type {
   TransactionStatus,
   TransactionType,
 } from '../types/domain';
-import { currentMonthISO, formatBRL, formatDateBR, formatNumber } from '../utils/format';
+import { currentMonthISO, formatBRL, formatDateBR, formatNumber, todayISO } from '../utils/format';
 import {
   isGoogleSheetsReady,
   loadGoogleSheetsConfig,
@@ -238,7 +239,7 @@ export const FinancePage: React.FC = () => {
     e.preventDefault();
     if (!db) return;
     try {
-      await createRecurringRule(db, {
+      const createdRule = await createRecurringRule(db, {
         account_id: accounts[0]?.id ?? 'acc_principal',
         category_id: recCategoryId || null,
         type: recType,
@@ -249,8 +250,17 @@ export const FinancePage: React.FC = () => {
       });
       setRecDesc('');
       setRecAmount('');
+      const today = todayISO();
+      const todayDay = Number(today.slice(8, 10));
+      const recRes = await processDueRecurringTransactions(db, today);
       bumpDataVersion();
-      notify('Regra recorrente salva.');
+      if (createdRule.day_of_month <= todayDay && recRes.createdRealized > 0) {
+        notify(
+          `Conta fixa salva e já ${createdRule.type === 'income' ? 'creditada' : 'descontada'} no saldo (dia ${createdRule.day_of_month}).`,
+        );
+      } else {
+        notify('Regra recorrente salva e prevista para este mês.');
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erro ao criar recorrência.', 'error');
     }
@@ -258,6 +268,21 @@ export const FinancePage: React.FC = () => {
 
   const handleGenerateRecurring = async () => {
     if (!db) return;
+    const today = todayISO();
+    if (month <= currentMonthISO()) {
+      const res = await processDueRecurringTransactions(db, today, {
+        monthOverride: month,
+        ignoreLocalOverrides: true,
+      });
+      bumpDataVersion();
+      const settled = res.createdRealized + res.settledExisting;
+      notify(
+        settled > 0
+          ? `${settled} conta(s) fixa(s) descontada(s)/creditada(s) e ${res.createdPlanned} prevista(s) em ${month}.`
+          : `${res.createdPlanned} lançamento(s) previsto(s) gerado(s) para ${month} (${res.skipped} já existente(s)).`,
+      );
+      return;
+    }
     const res = await generateMonthlyRecurringTransactions(db, month);
     bumpDataVersion();
     notify(
@@ -554,7 +579,12 @@ export const FinancePage: React.FC = () => {
       </div>
 
       {financeTab === 'installments' && (
-        <InstallmentsTabPanel accounts={accounts} categories={categories} month={month} />
+        <InstallmentsTabPanel
+          accounts={accounts}
+          categories={categories}
+          month={month}
+          onMonthChange={setMonth}
+        />
       )}
 
       {financeTab === 'family' && (
@@ -843,31 +873,58 @@ export const FinancePage: React.FC = () => {
         </section>
 
         <section className={cardClass}>
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <h3 className="font-semibold">Recorrências Mensais</h3>
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <h3 className="font-semibold">Recorrências Mensais (Contas Fixas)</h3>
             <button
               type="button"
               onClick={handleGenerateRecurring}
               disabled={recurringRules.length === 0}
               className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> Gerar em {month}
+              <RefreshCw className="h-3.5 w-3.5" /> Aplicar em {month}
             </button>
           </div>
+          <p className="mb-3 text-[11px] text-slate-500 dark:text-slate-400">
+            Baixa automática ativa: no dia do vencimento, as contas fixas são lançadas e descontadas/creditadas do saldo automaticamente.
+          </p>
 
           {recurringRules.length === 0 ? (
             <p className="mb-4 text-xs text-slate-500">
-              Cadastre contas fixas (aluguel, internet, academia, salário CLT) para gerar previsões do mês sem duplicar.
+              Cadastre contas fixas (aluguel, internet, academia, salário) para lançamento e baixa automática todo mês.
             </p>
           ) : (
-            <ul className="mb-4 max-h-48 space-y-2 overflow-y-auto">
-              {recurringRules.map((r) => (
+            <ul className="mb-4 max-h-52 space-y-2 overflow-y-auto">
+              {recurringRules.map((r) => {
+                const expectedHash = `rec_${r.id}_${month}`;
+                const matchedTx = transactions.find((t) => t.external_hash === expectedHash);
+                return (
                 <li
                   key={r.id}
-                  className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800"
                 >
-                  <div>
-                    <p className="font-medium">{r.description}</p>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="truncate font-medium">{r.description}</p>
+                      {matchedTx ? (
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                            matchedTx.status === 'realized'
+                              ? 'bg-emerald-500/15 text-emerald-500'
+                              : 'bg-amber-500/15 text-amber-500'
+                          }`}
+                        >
+                          {matchedTx.status === 'realized'
+                            ? r.type === 'income'
+                              ? 'Creditado'
+                              : 'Descontado'
+                            : 'Previsto'}
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-slate-500/15 px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                          A gerar
+                        </span>
+                      )}
+                    </div>
                     <p className="text-slate-500">
                       Dia {r.day_of_month} · {r.type === 'income' ? 'Receita' : 'Despesa'}
                     </p>
@@ -906,7 +963,8 @@ export const FinancePage: React.FC = () => {
                     </button>
                   </div>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
 

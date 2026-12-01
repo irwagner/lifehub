@@ -290,7 +290,8 @@ describe('Assistente IA Gemini (ações estruturadas, privacidade e fallback)', 
     const txs = await listTransactions(db);
     expect(txs).toHaveLength(1);
     expect(txs[0].description).toBe('Internet Fibra');
-    expect(txs[0].status).toBe('planned');
+    const isDayOne = new Date().getDate() === 1;
+    expect(txs[0].status).toBe(isDayOne ? 'realized' : 'planned');
     expect(txs[0].amount).toBe(119.9);
 
     await db.close();

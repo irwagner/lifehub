@@ -15,7 +15,33 @@ import type {
   TransactionStatus,
   TransactionType,
 } from '../types/domain';
-import { addMonthsISO, createId, round2 } from '../utils/format';
+import { addMonthsISO, createId, round2, todayISO } from '../utils/format';
+
+const RECURRING_MANUAL_UNPAID_KEY = 'lifehub_recurring_manual_unpaid_v1';
+const RECURRING_DELETED_HASHES_KEY = 'lifehub_recurring_deleted_hashes_v1';
+
+function readHashSet(storageKey: string): Set<string> {
+  try {
+    if (typeof localStorage === 'undefined') return new Set();
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.filter((v): v is string => typeof v === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writeHashSet(storageKey: string, set: Set<string>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    // Keep at most the last 500 hashes to avoid unbounded growth
+    const arr = Array.from(set).slice(-500);
+    localStorage.setItem(storageKey, JSON.stringify(arr));
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
 
 export interface AccountWithBalance extends Account {
   current_balance: number;
@@ -234,18 +260,60 @@ export async function toggleTransactionStatus(
   db: SqlExecutor,
   id: string,
 ): Promise<void> {
-  const rows = await db.select<Transaction>('SELECT status FROM transactions WHERE id = ?', [id]);
+  const rows = await db.select<Pick<Transaction, 'status' | 'external_hash'>>(
+    'SELECT status, external_hash FROM transactions WHERE id = ?',
+    [id],
+  );
   if (rows.length === 0) return;
   const nextStatus: TransactionStatus = rows[0].status === 'realized' ? 'planned' : 'realized';
   await db.execute(
     'UPDATE transactions SET status = ?, updated_at = ? WHERE id = ?',
     [nextStatus, new Date().toISOString(), id],
   );
+  const extHash = rows[0].external_hash;
+  if (extHash && extHash.startsWith('rec_')) {
+    const manualUnpaid = readHashSet(RECURRING_MANUAL_UNPAID_KEY);
+    if (nextStatus === 'planned') {
+      manualUnpaid.add(extHash);
+    } else {
+      manualUnpaid.delete(extHash);
+    }
+    writeHashSet(RECURRING_MANUAL_UNPAID_KEY, manualUnpaid);
+  }
 }
 
 export async function deleteTransaction(db: SqlExecutor, id: string): Promise<void> {
+  const rows = await db.select<Pick<Transaction, 'external_hash'>>(
+    'SELECT external_hash FROM transactions WHERE id = ?',
+    [id],
+  );
+  const extHash = rows[0]?.external_hash;
+  if (extHash && extHash.startsWith('rec_')) {
+    const deleted = readHashSet(RECURRING_DELETED_HASHES_KEY);
+    deleted.add(extHash);
+    writeHashSet(RECURRING_DELETED_HASHES_KEY, deleted);
+  }
   await db.execute('DELETE FROM transactions WHERE id = ?', [id]);
   recordTombstone('transactions', id);
+}
+
+export async function markTransactionsPaid(
+  db: SqlExecutor,
+  ids: string[],
+): Promise<number> {
+  if (ids.length === 0) return 0;
+  const now = new Date().toISOString();
+  let updated = 0;
+  await db.transaction(async (tx) => {
+    for (const id of ids) {
+      const res = await tx.execute(
+        `UPDATE transactions SET status = 'realized', updated_at = ? WHERE id = ? AND status = 'planned'`,
+        [now, id],
+      );
+      if (res.rowsAffected > 0) updated++;
+    }
+  });
+  return updated;
 }
 
 export async function deleteInstallmentGroup(db: SqlExecutor, groupId: string): Promise<number> {
@@ -739,6 +807,137 @@ export async function generateMonthlyRecurringTransactions(
   });
 
   return { created, skipped };
+}
+
+export interface ProcessDueRecurringResult {
+  createdRealized: number;
+  createdPlanned: number;
+  settledExisting: number;
+  skipped: number;
+  totalChanged: number;
+}
+
+/**
+ * Automatically ensures all active recurring rules exist for the current month
+ * and settles (marks as 'realized', deducting/crediting account balance) any
+ * recurring transaction whose due date is today or earlier in the current month.
+ * Respects manual user overrides (undoing to 'planned' or deleting a month's entry).
+ */
+export async function processDueRecurringTransactions(
+  db: SqlExecutor,
+  todayDateISO: string = todayISO(),
+  options?: { ignoreLocalOverrides?: boolean; monthOverride?: string },
+): Promise<ProcessDueRecurringResult> {
+  const rules = await listRecurringRules(db);
+  if (rules.length === 0) {
+    return { createdRealized: 0, createdPlanned: 0, settledExisting: 0, skipped: 0, totalChanged: 0 };
+  }
+
+  const month = options?.monthOverride ?? todayDateISO.slice(0, 7);
+  const [yStr, mStr] = month.split('-');
+  const year = Number(yStr);
+  const monthNum = Number(mStr);
+  const lastDay =
+    Number.isFinite(year) && Number.isFinite(monthNum) && monthNum >= 1 && monthNum <= 12
+      ? new Date(year, monthNum, 0).getDate()
+      : 28;
+
+  const hashes = rules.map((r) => `rec_${r.id}_${month}`);
+  const placeholders = hashes.map(() => '?').join(', ');
+  const existingRows = await db.select<Pick<Transaction, 'id' | 'external_hash' | 'status' | 'date'>>(
+    `SELECT id, external_hash, status, date FROM transactions WHERE external_hash IN (${placeholders})`,
+    hashes,
+  );
+  const existingByHash = new Map(
+    existingRows
+      .filter((r): r is { id: string; external_hash: string; status: TransactionStatus; date: string } =>
+        Boolean(r.external_hash),
+      )
+      .map((r) => [r.external_hash, r]),
+  );
+
+  const manualUnpaid = options?.ignoreLocalOverrides
+    ? new Set<string>()
+    : readHashSet(RECURRING_MANUAL_UNPAID_KEY);
+  const deletedHashes = options?.ignoreLocalOverrides
+    ? new Set<string>()
+    : readHashSet(RECURRING_DELETED_HASHES_KEY);
+
+  const now = new Date().toISOString();
+  let createdRealized = 0;
+  let createdPlanned = 0;
+  let settledExisting = 0;
+  let skipped = 0;
+
+  await db.transaction(async (tx) => {
+    for (const rule of rules) {
+      const hash = `rec_${rule.id}_${month}`;
+      const clampedDay = String(Math.min(rule.day_of_month, lastDay)).padStart(2, '0');
+      const dateISO = `${month}-${clampedDay}`;
+      const existing = existingByHash.get(hash);
+
+      if (existing) {
+        const dueDate = existing.date || dateISO;
+        if (
+          existing.status === 'planned' &&
+          dueDate <= todayDateISO &&
+          !manualUnpaid.has(hash)
+        ) {
+          await tx.execute(
+            `UPDATE transactions SET status = 'realized', updated_at = ? WHERE id = ?`,
+            [now, existing.id],
+          );
+          settledExisting++;
+        } else {
+          skipped++;
+        }
+        continue;
+      }
+
+      if (deletedHashes.has(hash)) {
+        skipped++;
+        continue;
+      }
+
+      const isDue = dateISO <= todayDateISO;
+      const status: TransactionStatus = isDue && !manualUnpaid.has(hash) ? 'realized' : 'planned';
+      const id = createId('tx');
+
+      await tx.execute(
+        `INSERT INTO transactions (
+          id, account_id, destination_account_id, category_id, type, source_type,
+          description, amount, date, due_date, status,
+          installment_group_id, installment_number, installment_total, external_hash,
+          notes, created_at, updated_at
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)`,
+        [
+          id,
+          rule.account_id,
+          rule.category_id,
+          rule.type,
+          rule.source_type,
+          rule.description,
+          round2(rule.amount),
+          dateISO,
+          dateISO,
+          status,
+          hash,
+          rule.notes || 'Gerado por regra recorrente mensal',
+          now,
+          now,
+        ],
+      );
+
+      if (status === 'realized') {
+        createdRealized++;
+      } else {
+        createdPlanned++;
+      }
+    }
+  });
+
+  const totalChanged = createdRealized + createdPlanned + settledExisting;
+  return { createdRealized, createdPlanned, settledExisting, skipped, totalChanged };
 }
 
 export interface BudgetWithUsage extends CategoryBudget {

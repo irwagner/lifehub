@@ -5,6 +5,8 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 import { getDatabase } from '../db/client';
 import type { SqlExecutor } from '../db/types';
 import { getSettings, updateSettings } from '../repositories/settingsRepo';
+import { processDueRecurringTransactions } from '../repositories/financeRepo';
+import { todayISO } from '../utils/format';
 import {
   AutoSyncController,
   isCloudSyncReady,
@@ -266,6 +268,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (async () => {
       try {
         const database = await getDatabase();
+        // Automatically generate and settle due recurring bills/incomes up to today
+        let autoSettledCount = 0;
+        try {
+          const recRes = await processDueRecurringTransactions(database, todayISO());
+          autoSettledCount = recRes.createdRealized + recRes.settledExisting;
+        } catch {
+          // Non-fatal: continue startup even if recurring settlement fails
+        }
         const loadedSettings = await getSettings(database);
         if (!active) return;
         setDb(database);
@@ -274,6 +284,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           loadModulesConfig({ onboardingCompleted: loadedSettings.onboarding_completed === 1 }),
         );
         setLoading(false);
+        if (autoSettledCount > 0) {
+          notify(
+            `${autoSettledCount} lançamento(s) fixo(s) com vencimento até hoje foi(ram) descontado(s)/creditado(s) automaticamente.`,
+            'info',
+          );
+          setDataVersion((v) => v + 1);
+        }
       } catch (err) {
         if (!active) return;
         setInitError(err instanceof Error ? err.message : 'Erro ao inicializar banco local.');
@@ -283,7 +300,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       active = false;
     };
-  }, []);
+  }, [notify]);
 
   // Automatic background E2EE Sync controller (on every action + startup + window focus/visibility/online)
   useEffect(() => {
@@ -296,6 +313,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       onStateChange: (st) => setAutoSyncStatus(st),
       onSynced: async (res) => {
         if (res.remoteHadData) {
+          try {
+            const recRes = await processDueRecurringTransactions(db, todayISO());
+            if (recRes.totalChanged > 0) {
+              controller.schedule();
+            }
+          } catch {
+            // ignore recurring check error after sync
+          }
           const fresh = await getSettings(db);
           setSettings(fresh);
           setModules(
@@ -320,9 +345,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (document.visibilityState === 'hidden') return;
       const now = Date.now();
       if (now - lastFocusSyncAtRef.current < 15_000) return;
+      lastFocusSyncAtRef.current = now;
+      void processDueRecurringTransactions(db, todayISO())
+        .then((recRes) => {
+          if (recRes.totalChanged > 0) {
+            setDataVersion((v) => v + 1);
+            const settled = recRes.createdRealized + recRes.settledExisting;
+            if (settled > 0) {
+              notify(
+                `${settled} lançamento(s) fixo(s) com vencimento até hoje foi(ram) descontado(s)/creditado(s).`,
+                'info',
+              );
+            }
+          }
+        })
+        .catch(() => {});
       const cfg = loadCloudSyncConfig(deviceName);
       if (isCloudSyncReady(cfg) && cfg.autoSync !== false) {
-        lastFocusSyncAtRef.current = now;
         void controller.flushNow();
       }
     };

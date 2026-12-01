@@ -24,6 +24,7 @@ import {
   listGoals,
   listRecurringRules,
   listTransactions,
+  processDueRecurringTransactions,
   updateRecurringRule,
   updateTransaction,
   upsertCategoryBudget,
@@ -1596,12 +1597,19 @@ export async function executeProposedAiAction(
     const todayYear = Number(yStr);
     const todayMonth = Number(mStr);
     const todayDay = Number(dStr);
+    const currentYM = `${todayYear}-${String(todayMonth).padStart(2, '0')}`;
     const targetMonth =
       rule.day_of_month >= todayDay
-        ? `${todayYear}-${String(todayMonth).padStart(2, '0')}`
+        ? currentYM
         : todayMonth === 12
           ? `${todayYear + 1}-01`
           : `${todayYear}-${String(todayMonth + 1).padStart(2, '0')}`;
+
+    if (targetMonth === currentYM && rule.day_of_month === todayDay) {
+      await processDueRecurringTransactions(db, today);
+      return `Despesa/receita fixa salva: ${rule.description} (${formatBRL(rule.amount)} · dia ${String(rule.day_of_month).padStart(2, '0')}, já lançada e descontada/creditada hoje).`;
+    }
+
     await generateMonthlyRecurringTransactions(db, targetMonth);
 
     return `Despesa/receita fixa salva: ${rule.description} (${formatBRL(rule.amount)} · dia ${String(rule.day_of_month).padStart(2, '0')}, já prevista em ${targetMonth}).`;
