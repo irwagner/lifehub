@@ -111,6 +111,7 @@ import {
   groupMonthTransactionsByCard,
   isAdvancedInstallment,
 } from '../services/cardGrouping';
+import { GpsOdometerCard } from '../components/GpsOdometerCard';
 import { CURRENT_APP_VERSION } from '../services/updater';
 import {
   EVENT_CATEGORY_META,
@@ -2056,6 +2057,17 @@ export const MobileApp: React.FC = () => {
         {/* TAB 4: TRABALHO UBER / 99 MOTO */}
         {tab === 'work' && (
           <>
+            <GpsOdometerCard
+              compact
+              onFinishToWorkSession={(draft) => {
+                setWsKm(draft.km > 0 ? String(draft.km) : '');
+                setWsStart(draft.startTime);
+                setWsEnd(draft.endTime);
+                setSheet('work');
+              }}
+              onNotify={(text, kind) => showToast(text, kind === 'error' ? 'err' : 'ok')}
+            />
+
             <section className="rounded-2xl bg-gradient-to-br from-emerald-600 to-teal-700 p-5 text-white shadow-lg">
               <p className="text-xs font-medium opacity-85">Líquido Operacional (Semana)</p>
               <p className="mt-1 text-3xl font-bold tabular-nums">

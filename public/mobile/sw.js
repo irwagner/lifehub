@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lifehub-mobile-v0.6.2';
+const CACHE_NAME = 'lifehub-mobile-v0.7.0';
 const PRECACHE_URLS = ['/manifest.webmanifest', '/icon.svg', '/sql-wasm.wasm'];
 
 self.addEventListener('install', (event) => {

@@ -9,6 +9,7 @@ import {
   Lightbulb,
   Menu,
   Moon,
+  Navigation,
   Plus,
   Search,
   Settings as SettingsIcon,
@@ -21,9 +22,11 @@ import {
 } from 'lucide-react';
 import { useApp, type NavSection, type QuickActionType } from '../context/AppContext';
 import { isNavSectionEnabled } from '../services/modulesConfig';
+import { gpsOdometer, type GpsOdometerState } from '../services/gpsOdometer';
 import { getSkinDefinition } from '../services/skins';
 import { CURRENT_APP_VERSION } from '../services/updater';
 import { ROUTINE_MODE_LABELS } from '../types/domain';
+import { formatNumber } from '../utils/format';
 import { AiAssistantDrawer } from './AiAssistantDrawer';
 import { CloudSyncQuickButton } from './CloudSyncQuickButton';
 import { GlobalSearchModal } from './GlobalSearchModal';
@@ -129,6 +132,25 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     ['concept_flup_delivery', 'concept_voip_desktop', 'concept_sprinta', 'concept_cyfocus'].includes(
       activeSkin.id,
     );
+
+  const [gpsState, setGpsState] = useState<GpsOdometerState | null>(() =>
+    gpsOdometer.getCachedState(),
+  );
+
+  useEffect(() => {
+    let cleanup: (() => void) | null = null;
+    let mounted = true;
+    void gpsOdometer.subscribe((st) => {
+      if (mounted) setGpsState(st);
+    }).then((unsub) => {
+      if (mounted) cleanup = unsub;
+      else unsub();
+    });
+    return () => {
+      mounted = false;
+      cleanup?.();
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -527,6 +549,20 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   const renderOverlays = () => (
     <>
+      {gpsState?.isTracking && activeSection !== 'work' && (
+        <button
+          type="button"
+          onClick={() => setActiveSection('work')}
+          className={`fixed bottom-20 left-3 z-50 inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-bold text-white shadow-xl transition hover:scale-[1.02] lg:bottom-5 lg:left-5 ${
+            gpsState.isPaused ? 'bg-amber-600' : 'bg-emerald-600'
+          }`}
+        >
+          <Navigation className={`h-3.5 w-3.5 ${gpsState.isPaused ? '' : 'animate-pulse'}`} />
+          <span className="font-mono tabular-nums">
+            {gpsState.isPaused ? 'GPS Pausado' : 'GPS'} · {formatNumber(gpsState.km, 1)} km
+          </span>
+        </button>
+      )}
       {renderMobileBottomBar()}
       {renderMobileQuickSheet()}
       <UpdateBanner />

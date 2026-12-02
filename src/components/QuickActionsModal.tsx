@@ -12,6 +12,7 @@ import {
   getLastRecordedOdometer,
   listVehicles,
 } from '../repositories/workRepo';
+import { consumePendingGpsWorkDraft } from '../services/gpsOdometer';
 import { isChildWeekend } from '../services/recurrence';
 import {
   EVENT_CATEGORY_META,
@@ -105,6 +106,17 @@ export const QuickActionsModal: React.FC = () => {
       setWsVehicleId(activeVeh?.id ?? '');
       if (lastOdo != null && !wsKmStart) {
         setWsKmStart(String(lastOdo));
+      }
+      if (quickAction === 'work_session') {
+        const gpsDraft = consumePendingGpsWorkDraft();
+        if (gpsDraft) {
+          setWsKmMode('total');
+          setWsKmTotal(gpsDraft.km > 0 ? String(gpsDraft.km) : '');
+          setWsDate(gpsDraft.date);
+          setWsStart(gpsDraft.startTime);
+          setWsEnd(gpsDraft.endTime);
+          setWsNotes(gpsDraft.notes);
+        }
       }
     })();
   }, [db, quickAction]);

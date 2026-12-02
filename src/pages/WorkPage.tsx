@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Bike, Calculator, Check, Download, Pencil, Plus, Trash2 } from 'lucide-react';
 import { EmptyState } from '../components/EmptyState';
+import { GpsOdometerCard } from '../components/GpsOdometerCard';
 import { GroupedBarChart } from '../components/GroupedBarChart';
 import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
@@ -253,6 +254,12 @@ export const WorkPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Live GPS Odometer (Background Android Foreground Service + Web Fallback) */}
+      <GpsOdometerCard
+        onFinishToWorkSession={() => openQuickAction('work_session')}
+        onNotify={notify}
+      />
 
       {/* Period KPIs */}
       {stats && (
